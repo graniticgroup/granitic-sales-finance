@@ -2,19 +2,25 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
+    // Super admins: an admins/{uid} document exists. They can see and manage every team.
     function isAdmin() {
       return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
-    function isApproved() {
-      return signedIn() && (isAdmin() || (
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'approved'
-      ));
+    function account() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
+    function isApproved() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && account().status == 'approved';
+    }
+    function hasTeam() { return isApproved() && account().get('team', '') != ''; }
+    function inTeam(teamId) { return isApproved() && account().get('team', '') == teamId; }
 
     match /admins/{uid} {
-      allow read: if signedIn() && request.auth.uid == uid;
-      allow write: if false; // Bootstrap admins in Firebase Console.
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // Super admins can add or remove other super admins, but never change their own access.
+      allow create, update, delete: if isAdmin() && uid != request.auth.uid;
     }
 
     match /users/{uid} {
@@ -26,8 +32,31 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
+    match /teams/{teamId} {
+      allow read: if isAdmin() || isApproved();
+      allow create, update: if isAdmin() && request.resource.data.name is string;
+      allow delete: if false;
+    }
+
+    // Each team's clients, quotations, invoices, jobs and payments.
+    match /teamWorkspaces/{teamId} {
+      allow read, write: if isAdmin() || inTeam(teamId);
+    }
+
+    // Company name, default currency and bank details used on invoices.
+    match /settings/{docId} {
+      allow read: if isAdmin() || isApproved();
+      allow write: if isAdmin();
+    }
+
+    // Shared document-number counter so quotation/invoice numbers never repeat across teams.
+    match /counters/{docId} {
+      allow read, write: if isAdmin() || hasTeam();
+    }
+
+    // Old single shared workspace, kept as a backup after moving to teams.
     match /workspaces/{workspaceId} {
-      allow read, create, update, delete: if isApproved();
+      allow read, write: if isAdmin();
     }
   }
 }
